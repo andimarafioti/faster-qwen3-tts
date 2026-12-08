@@ -67,25 +67,27 @@ class TalkerGraph:
             if not layer.is_initialized:
                 layer.lazy_initialization(dummy_k, dummy_k)
 
-    def _build_attention_masks(self, attention_mask: torch.Tensor | None = None):
+    def _build_attention_masks(self, left_padding: tuple[int, ...] = (0,)):
         max_len = self.max_seq_len
-        self.attn_mask_table = [None] * max_len
-        key_positions = torch.arange(max_len, device=self.device)
         min_value = torch.finfo(self.dtype).min
-        padding = None if attention_mask is None else attention_mask.to(torch.bool)
-        sliding_window = self.model.config.sliding_window
-
-        for i in range(max_len):
-            allowed = key_positions <= i
-            if sliding_window is not None:
-                allowed = allowed & (key_positions > i - sliding_window)
-            allowed = allowed.unsqueeze(0) if padding is None else allowed.unsqueeze(0) & padding
-            full = torch.where(
-                allowed,
-                torch.zeros((), dtype=self.dtype, device=self.device),
-                torch.full((), min_value, dtype=self.dtype, device=self.device),
-            )
-            self.attn_mask_table[i] = full.unsqueeze(1).unsqueeze(1)
+        # Only self.attn_mask is captured. Free the old table before allocating
+        # another layout, since left-padded rows can require quadratic storage.
+        self.attn_mask_table = None
+        # A causal mask depends only on key_position - query_position.
+        offsets = torch.arange(1 - max_len, max_len, device=self.device)
+        blocked = offsets > 0
+        if self.model.config.sliding_window is not None:
+            blocked |= offsets <= -self.model.config.sliding_window
+        bias = torch.zeros_like(offsets, dtype=self.dtype).masked_fill_(blocked, min_value)
+        # Each window is a full row. The first starts at offset 1-max_len,
+        # which corresponds to the last query position. Unpadded rows share storage.
+        rows = bias.unfold(0, max_len, 1)[:, None, :]
+        if left_padding != (0,):
+            first_key = offsets.new_tensor(left_padding)[:, None]
+            key_positions = torch.arange(max_len, device=self.device)
+            rows = rows.masked_fill(key_positions < first_key, min_value)
+        self.attn_mask_table = rows[:, :, None, None, :].unbind(0)[::-1]
+        self._mask_key = left_padding
 
         if self.attn_mask is None:
             self.attn_mask = self.attn_mask_table[0].clone()
@@ -173,23 +175,11 @@ class TalkerGraph:
 
     def set_generation_state(self, attention_mask: torch.Tensor, rope_deltas: torch.Tensor | None):
         """Set padding-aware attention mask and rope deltas for decode parity."""
-        mask_key = None
-        full_attention_mask = None
+        left_padding = (0,)
         if attention_mask is not None:
-            pad_counts = (attention_mask == 0).sum(dim=-1)
-            mask_key = tuple(pad_counts.tolist())
-            full_attention_mask = torch.ones(
-                attention_mask.shape[0],
-                self.max_seq_len,
-                dtype=attention_mask.dtype,
-                device=attention_mask.device,
-            )
-            for b, pads in enumerate(pad_counts.tolist()):
-                if pads > 0:
-                    full_attention_mask[b, :pads] = 0
-        if self.attn_mask_table is None or mask_key != self._mask_key:
-            self._build_attention_masks(full_attention_mask)
-            self._mask_key = mask_key
+            left_padding = tuple((attention_mask == 0).sum(dim=-1).tolist())
+        if self.attn_mask_table is None or left_padding != self._mask_key:
+            self._build_attention_masks(left_padding)
         if rope_deltas is None:
             self.rope_deltas.zero_()
         else:
