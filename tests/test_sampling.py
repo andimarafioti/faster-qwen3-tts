@@ -21,6 +21,34 @@ def test_repetition_penalty_uses_all_history():
     assert pytest.approx(out[0, 0, 8].item(), rel=1e-6) == -1.0 * 1.1
 
 
+def test_predictor_recaptures_only_on_effective_sampling_changes():
+    from faster_qwen3_tts.predictor_graph import PredictorGraph
+
+    calls = []
+
+    def capture(self, num_warmup=3):
+        calls.append((self.do_sample, self.top_k, self.top_p, self.temperature))
+        self.captured = True
+
+    # No device needed to check the sampling policy between requests.
+    predictor = types.SimpleNamespace(
+        captured=True, do_sample=True, top_k=50, top_p=1.0, temperature=0.9,
+    )
+    predictor.capture = types.MethodType(capture, predictor)
+    for settings in [
+        (True, 50, 1.0, 0.9),
+        (False, 50, 1.0, 0.9),
+        (False, 10, 0.7, 0.5),
+        (True, 10, 0.7, 0.5),
+        (True, 10, 0.7, 0.5),
+        (True, 10, 0.8, 0.5),
+    ]:
+        PredictorGraph.configure_sampling(predictor, *settings)
+
+    assert [row[0] for row in calls] == [False, True, True]
+    assert calls[-2:] == [(True, 10, 0.7, 0.5), (True, 10, 0.8, 0.5)]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fast_generate syncs.")
 def test_min_new_tokens_suppresses_early_eos():
     class DummyConfig:
@@ -77,6 +105,9 @@ def test_min_new_tokens_suppresses_early_eos():
             )
 
     class DummyPredictorGraph:
+        def configure_sampling(self, do_sample, top_k, top_p, temperature):
+            self.greedy = not do_sample
+
         def run(self, pred_input):
             return torch.zeros(15, dtype=torch.long, device=pred_input.device)
 
@@ -98,6 +129,7 @@ def test_min_new_tokens_suppresses_early_eos():
     tth = torch.zeros(1, 1, 4, device="cuda")
     tpe = torch.zeros(1, 1, 4, device="cuda")
 
+    predictor_graph = DummyPredictorGraph()
     codec_ids, _ = fast_generate(
         talker=talker,
         talker_input_embeds=tie,
@@ -105,13 +137,14 @@ def test_min_new_tokens_suppresses_early_eos():
         trailing_text_hiddens=tth,
         tts_pad_embed=tpe,
         config=talker.config,
-        predictor_graph=DummyPredictorGraph(),
+        predictor_graph=predictor_graph,
         talker_graph=DummyTalkerGraph(),
         max_new_tokens=3,
         min_new_tokens=2,
         do_sample=False,
     )
 
+    assert predictor_graph.greedy
     assert codec_ids is not None
     assert codec_ids.shape[0] >= 2
     eos_id = talker.config.codec_eos_token_id

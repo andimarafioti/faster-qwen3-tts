@@ -166,9 +166,27 @@ class PredictorGraph:
 
         return self.output_tokens
 
+    def configure_sampling(self, do_sample, top_k, top_p, temperature):
+        """Keep a single capture, replacing it only when the sampler changes."""
+        if self.captured and do_sample == self.do_sample and (
+            not do_sample or (top_k, top_p, temperature) == (self.top_k, self.top_p, self.temperature)
+        ):
+            return
+        self.do_sample = do_sample
+        self.top_k = top_k
+        self.top_p = top_p
+        self.temperature = temperature
+        self.captured = False
+        self.graph = None
+        self.capture()
+
     @torch.inference_mode()
     def capture(self, num_warmup=3):
-        """Warmup and capture the CUDA graph."""
+        """Capture without advancing the caller's sampling stream during warmup."""
+        with torch.random.fork_rng(devices=[self.device_index]):
+            self._capture(num_warmup)
+
+    def _capture(self, num_warmup):
         print(f"Warming up predictor ({num_warmup} runs)...")
 
         # Force cache initialization before graph capture
