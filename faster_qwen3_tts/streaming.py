@@ -51,6 +51,7 @@ def fast_generate_streaming(
         if i != eos_id:
             suppress_mask[i] = True
 
+    predictor_graph.configure_sampling(do_sample, top_k, top_p, temperature)
     predictor = talker.code_predictor
     talker_codec_embed = talker.get_input_embeddings()
     talker_codec_head = talker.codec_head

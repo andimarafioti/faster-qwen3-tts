@@ -96,6 +96,12 @@ def fast_generate(
         }
         return talker_codes_list[0] if talker_codes_list else None, timing
     
+    predictor_graph.configure_sampling(
+        subtalker_dosample if subtalker_dosample is not None else do_sample,
+        subtalker_top_k if subtalker_top_k is not None else top_k,
+        subtalker_top_p if subtalker_top_p is not None else top_p,
+        subtalker_temperature if subtalker_temperature is not None else temperature,
+    )
     predictor = talker.code_predictor
     talker_codec_embed = talker.get_input_embeddings()
     talker_codec_head = talker.codec_head
