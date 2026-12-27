@@ -55,12 +55,10 @@ def sample_logits(
         topk_vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
         logits = torch.where(logits < topk_vals[..., -1:], torch.full_like(logits, float("-inf")), logits)
     if top_p < 1.0:
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-        probs = F.softmax(sorted_logits, dim=-1)
-        cumulative_probs = torch.cumsum(probs, dim=-1)
-        sorted_indices_to_remove = cumulative_probs > top_p
-        sorted_indices_to_remove[..., 0] = False
-        sorted_logits[sorted_indices_to_remove] = float("-inf")
-        logits = torch.full_like(logits, float("-inf"))
-        logits.scatter_(-1, sorted_indices, sorted_logits)
+        # Discard only the low-probability tail that fits outside the nucleus.
+        sorted_logits, sorted_indices = torch.sort(logits, dim=-1)
+        tail_mass = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+        remove = tail_mass <= 1.0 - top_p
+        remove[..., -1] = False
+        logits = logits.masked_fill(remove.scatter(-1, sorted_indices, remove), float("-inf"))
     return torch.multinomial(F.softmax(logits, dim=-1), 1).squeeze(-1)

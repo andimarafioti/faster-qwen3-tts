@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from faster_qwen3_tts.generate import fast_generate
-from faster_qwen3_tts.sampling import apply_repetition_penalty
+from faster_qwen3_tts.sampling import apply_repetition_penalty, sample_logits
 
 
 def test_repetition_penalty_uses_all_history():
@@ -116,3 +116,20 @@ def test_min_new_tokens_suppresses_early_eos():
     assert codec_ids.shape[0] >= 2
     eos_id = talker.config.codec_eos_token_id
     assert (codec_ids[:2, 0] == eos_id).sum().item() == 0
+
+
+def test_top_p_keeps_the_threshold_crossing_token(monkeypatch):
+    # Both rows need the second most likely token to reach a mass of 0.8.
+    logits = torch.tensor([[0.6, 0.3, 0.1], [0.25, 0.05, 0.7]]).log()
+    expected = torch.tensor([[0.6 / 0.9, 0.3 / 0.9, 0.0], [0.25 / 0.95, 0.0, 0.7 / 0.95]])
+
+    draws = []
+
+    def capture_distribution(probs, num_samples):
+        draws.append(probs)
+        return probs.argmax(dim=-1, keepdim=True)
+
+    monkeypatch.setattr(torch, "multinomial", capture_distribution)
+    sample_logits(logits, temperature=1.0, top_k=0, top_p=0.8, do_sample=True)
+    (actual,) = draws
+    torch.testing.assert_close(actual, expected)
